@@ -1,70 +1,61 @@
-# Distributed Job Processing Platform (TaskFlow)
+# TaskFlow · Distributed job queue
 
-A distributed job processing platform with persistent job state, retries, and downloadable job outputs.
+TaskFlow accepts work through an HTTP API, records it in PostgreSQL and runs it in a separate Node.js worker. The browser receives a job ID right away. You can close the tab, come back later and inspect the result or download the finished file.
 
-Built with **Node.js, Express, PostgreSQL 16, Redis 7, BullMQ, Sharp, Nodemailer, and React**.
+## What can you run?
 
----
+| Real-world use | What you submit | What you get |
+| --- | --- | --- |
+| Prepare a product photo for a storefront | An image and target dimensions, or a WebP quality setting | A resized or compressed file with measured dimensions and byte size |
+| Send a background notification | An approved recipient, subject and message | The SMTP server’s acceptance result and message ID |
+| Review processing activity | A report type and a UTC date range | A CSV of up to 500 of your most recent matching jobs, plus counts and average measured runtime |
 
-## 🌟 Core Features & Highlights
+A report is generated once per submission. SMTP acceptance confirms that the mail server took the message. Final inbox delivery depends on the provider.
 
-- **Real Task Execution Engine**:
-  - **Image Processing**: Fast image transformations (resizing, format conversion, and WebP compression) powered by `sharp`, saving processed assets to durable shared storage.
-  - **Email Dispatching**: Text messages sent via authenticated or private SMTP with TLS. The worker records SMTP acceptance.
-  - **CSV Analytics Reporting**: Queries up to 500 job records for the requesting account in the selected UTC date range and exports them with measured run times.
-- **Durable File Storage API**:
-  - `POST /api/files/upload`: Secure multipart file uploads with size caps, MIME type validation, and UUID-based randomized filenames.
-  - `GET /api/files/view`: Authenticated inline image preview for the file owner.
-  - `GET /api/files/download`: Authenticated attachment downloads for the job owner.
-- **Real-Time Live Streaming (SSE)**:
-  - `GET /api/jobs/stream`: Server-Sent Events stream backed by Redis Pub/Sub, delivering job status updates to connected dashboards.
-- **Reliability & Fault-Tolerance Engine**:
-  - **Transactional Outbox**: Atomic CTE `FOR UPDATE SKIP LOCKED` claim-and-lease batching. The reconciler recovers work when the queue and database diverge.
-  - **Ingress Idempotency**: Deterministic SHA-256 fingerprinting using canonical JSON key sorting. Identical retries return HTTP 200 `Idempotency-Replay: true`; conflicting payloads trigger HTTP 409.
-  - **Worker Leases & Fencing Tokens**: Atomic claims with unique execution tokens and 60-second leases. Stale or zombie workers cannot overwrite newer job outcomes.
-  - **Heartbeats & `AbortController`**: Periodic 20-second lease renewals. If a lease expires or a network partition occurs, the worker signals cancellation and checks ownership before recording completion.
-  - **Background Queue Reconciler**: Sweeps expired leases back to `queued` and re-enqueues jobs missing from BullMQ after Redis data loss or restarts.
-  - **Dead-Letter Queue & Admin Console**: Timing-safe authenticated dashboard for inspecting dead events, replaying poison pills, and retrying failed jobs.
-- **Security Hardening**:
-  - Helmet with custom Content Security Policy and Cross-Origin Resource Policy.
-  - Redis-backed API Gateway rate limiting + strict brute-force protection on authentication routes.
-  - Strict path traversal guards preventing directory escaping on all file operations.
+## Architecture and tech stack
 
----
-
-## Architecture Diagram
-
-```text
-Browser (React 18 + Vite)
-    |
-    v (HTTP / SSE / Multipart)
-API Gateway :4000  -- IP Rate Limiting, Request Correlation IDs, Reverse Proxy
-    |
-    +------------------------------------------+
-    |                                          |
-    v                                          v
-Job Service :5000                          Storage Volume
-  - JWT Auth & Rate Limiting                 - storage/uploads
-  - Idempotency & Canonical Hashing          - storage/processed
-  - Transactional Outbox Dispatcher          - storage/reports
-  - Background Queue Reconciler
-  - File Upload & Download Routes
-  - Server-Sent Events (SSE) Stream
-    |                         |
-    v                         v
-PostgreSQL 16               Redis 7 / BullMQ
-(Authority & Outbox)       (Scheduler & Pub/Sub)
-    ^                         |
-    |                         v
-    +--------------------- Worker Pool
-                             - Atomic Claims & Fencing Tokens
-                             - Heartbeat Leases & AbortController
-                             - Sharp Image Engine
-                             - Nodemailer Dispatcher
-                             - CSV Analytics Generator
+```mermaid
+flowchart LR
+    UI["React dashboard"] --> N["Nginx"]
+    N --> G["Express gateway"]
+    G --> API["Job service"]
+    G -->|Rate limits| R[("Redis")]
+    API -->|Jobs and outbox| DB[("PostgreSQL")]
+    API -->|BullMQ dispatcher| R
+    R -->|Job ID| W["Node.js worker"]
+    W -->|Claim and record result| DB
+    W -->|Status events| R
+    R -->|Pub/Sub| API
+    API -->|Live updates via SSE| UI
+    W --> F[("Shared files")]
+    API --> F
+    W --> SMTP["SMTP server"]
 ```
 
----
+| Component | What it does |
+| --- | --- |
+| React, Vite and Nginx | Build and serve the dashboard, forward API requests and display live job status. |
+| Node.js and Express | Run the gateway and job API. Zod validates payloads, bcryptjs hashes passwords and JWTs identify accounts. |
+| PostgreSQL and pg | Store users, job payloads, results, execution leases and outbox events. |
+| Redis, ioredis and BullMQ | Coordinate queued work, priority, delayed retries, gateway counters and live notifications. |
+| Multer, Sharp and Nodemailer | Receive uploads, transform images and submit mail over TLS. |
+| Docker Compose | Start six services and share files between the job service and worker. |
+
+## Follow an image job through the code
+
+1. [The upload route](job-service/src/fileRoutes.js) checks the image and returns an account-specific file key. Uploads are limited to 15 MB and 25 megapixels.
+2. [The job API](job-service/src/routes.js) saves the job and a pending dispatch event in the same PostgreSQL transaction. A crash after commit leaves a record of the work still to be queued.
+3. [The dispatcher](job-service/src/outbox/dispatcher.js) claims pending events and [adds the job ID to BullMQ](job-service/src/enqueueJob.js). Image bytes stay in shared storage.
+4. [The worker](worker/src/processor.js) claims the queued row, transforms the source with Sharp and measures the output. A resize uses a centered crop to fill the target dimensions.
+5. Redis Pub/Sub carries status events to the job service. [The browser](frontend/src/api.js) receives them over an authenticated Server-Sent Events stream and refreshes the dashboard. File downloads check ownership.
+
+## Retries and recovery
+
+- **Repeated requests.** Reuse an `Idempotency-Key` for retries of the same submission. A matching request returns the existing job. Different content under the same key returns HTTP 409.
+- **Execution failures.** BullMQ normally allows three attempts with exponential backoff. A worker handles up to five jobs concurrently by default.
+- **Worker crashes.** A worker renews a 60-second lease every 20 seconds by default. A unique token prevents a stale attempt from recording a newer attempt’s result. [The reconciler](job-service/src/services/reconciler.js) checks expired leases and missing queue entries.
+- **External effects.** If a worker crashes after SMTP acceptance and before saving the result, a retry can send another message. Account for this when choosing notification workflows.
+- **Operator recovery.** The admin console distinguishes failed execution from exhausted dispatch attempts. It supports retrying failed jobs and replaying dead outbox events.
 
 ## Quickstart with Docker Compose
 
@@ -153,7 +144,7 @@ Against a running Compose stack, `npm run smoke` exercises API submission, queue
 | `PATCH` | `/api/jobs/:id/cancel` | Safely cancel a queued job before worker claim. |
 | `GET` | `/api/jobs/stats` | Status counts summary for current user. |
 | `GET` | `/api/jobs/stream` | Server-Sent Events (SSE) live job update stream. |
-| `POST` | `/api/files/upload` | Multipart file upload (max 15MB, PNG/JPEG/WebP). |
+| `POST` | `/api/files/upload` | Multipart file upload (max 15MB, PNG/JPEG/WebP/GIF). |
 | `GET` | `/api/files/view?key=...` | Render processed image inline in browser. |
 | `GET` | `/api/files/download?key=...` | Download output artifact (processed image or CSV). |
 
@@ -167,12 +158,3 @@ Against a running Compose stack, `npm run smoke` exercises API submission, queue
 | `GET` | `/api/admin/jobs/failed` | Inspect failed jobs with error stacks. |
 | `POST` | `/api/admin/jobs/:id/retry` | Reset failed job to `queued` and insert outbox event. |
 | `POST` | `/api/admin/jobs/:id/re-enqueue` | Re-enqueue a stranded queued job into BullMQ. |
-
----
-
-## Production Security Notes
-
-1. **Deterministic Fingerprints**: All request bodies are canonicalized before hashing to ensure that JSON key order variations do not bypass idempotency.
-2. **Zero-Trust File Operations**: Storage resolution uses `storage.resolveSafe()` which strictly verifies that the normalized path remains enclosed within the configured `STORAGE_DIR`.
-3. **Database Leases**: The database is the single authority of state; Redis and BullMQ act as low-latency schedulers. Even if BullMQ drops jobs or crashes, the reconciler restores consistency automatically.
-4. **Fencing Tokens**: Every execution attempt receives a fresh UUID token. Database completion queries enforce `execution_token = $token`, preventing stale worker updates from overwriting newer execution cycles.
