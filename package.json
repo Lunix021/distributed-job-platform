@@ -1,0 +1,9 @@
+{
+  "name": "distributed-job-processing-platform",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/reliability.test.js tests/real-tasks.test.js",
+    "smoke": "node scripts/smoke-test.js"
+  }
+}
