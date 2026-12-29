@@ -1,6 +1,21 @@
-# TaskFlow · Distributed job queue
+# TaskFlow · Background jobs with live progress and recovery
 
-TaskFlow accepts work through an HTTP API, records it in PostgreSQL and runs it in a separate Node.js worker. The browser receives a job ID right away. You can close the tab, come back later and inspect the result or download the finished file.
+Imagine you run an online shop and need a square version of a product photo. Upload it, choose the size and TaskFlow gives you a **job ID**. Think of it as a pickup number. You can close the tab while a separate program called a *worker* resizes the photo. Later, open the dashboard to check the status and download the finished image.
+
+TaskFlow is a **distributed job queue**. One service accepts requests, a queue keeps track of what should run next, and workers do the work. That lets the website keep responding while slower tasks run in the background.
+
+## What makes TaskFlow different?
+
+Moving work to the background is only the first step. TaskFlow also tracks what happens **between accepting a request and delivering a result**. It pairs a permanent job record in PostgreSQL with a fast work queue in Redis.
+
+| What could go wrong? | How TaskFlow handles it |
+| --- | --- |
+| Your connection drops after you click Submit. Did it go through? | An app can resend the same request with the same unique key and get the original job ID back. |
+| The service stops after saving the job but before sending it to the queue. | It saves a reminder to queue the job alongside the job itself. The dispatcher can pick up that reminder after restart. |
+| A worker stops halfway through a resize. | Workers regularly check in. If a check-in expires, the system can recover the job and prevent the old worker from overwriting a newer result. |
+| A task keeps failing. | An operator can see whether the job failed to reach the queue or failed while running, then retry the right step. |
+
+**Try it yourself** · Follow the [Docker quickstart](#quickstart-with-docker-compose), submit a resize, then close and reopen the dashboard. Find the job by ID and compare the downloaded image dimensions with the size you requested.
 
 ## What can you run?
 
